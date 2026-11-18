@@ -1,0 +1,20 @@
+# ESP-IDF / CMake build outputs
+build/
+cmake-build-*/
+sdkconfig.old
+.build-profile
+
+# IDE / editor
+.idea/
+.vscode/
+.mimocode/
+.commandcode/
+*.user
+*.suo
+.DS_Store
+Thumbs.db
+
+# Python
+__pycache__/
+*.pyc
+.venv/
