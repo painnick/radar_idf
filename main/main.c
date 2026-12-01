@@ -14,7 +14,7 @@
  *   GND               -> common ground with ESP32
  *
  * Behavior:
- *   Start and the single direction reversal each run at 100% PWM for
+ *   Start and the single direction reversal each run at 85% PWM for
  *   CONFIG_MOTOR_KICK_MS (default 400 ms), then cruise at
  *   CONFIG_MOTOR_PWM_DUTY_PERCENT (default 80%).
  *   First end-stop reverses direction. The opposite end-stop brakes and stays stopped.
@@ -83,16 +83,19 @@ static motor_dir_t choose_start_dir(void)
 #endif
 }
 
-/** 100% PWM for the kick window, then the caller drops to cruise unless an end-stop arrives first. */
+#define MOTOR_KICK_DUTY_PERCENT 85
+
+/** Kick-window duty, then the caller drops to cruise unless an end-stop arrives first. */
 static void begin_kick(motor_dir_t dir, TickType_t *kick_deadline)
 {
-    /* Drop direction first so the 100% duty is not applied in the old direction. */
+    /* Drop direction first so the kick duty is not applied in the old direction. */
     ESP_ERROR_CHECK(motor_drv8871_set_dir(MOTOR_DIR_STOP));
-    ESP_ERROR_CHECK(motor_drv8871_set_duty_percent(100));
+    ESP_ERROR_CHECK(motor_drv8871_set_duty_percent(MOTOR_KICK_DUTY_PERCENT));
     ESP_ERROR_CHECK(motor_drv8871_set_dir(dir));
     *kick_deadline = xTaskGetTickCount() + pdMS_TO_TICKS(CONFIG_MOTOR_KICK_MS);
-    ESP_LOGI(TAG, "kick %s at 100%% for %dms",
-             (dir == MOTOR_DIR_FORWARD) ? "FORWARD" : "REVERSE", CONFIG_MOTOR_KICK_MS);
+    ESP_LOGI(TAG, "kick %s at %u%% for %dms",
+             (dir == MOTOR_DIR_FORWARD) ? "FORWARD" : "REVERSE",
+             (unsigned)MOTOR_KICK_DUTY_PERCENT, CONFIG_MOTOR_KICK_MS);
 }
 
 static void motor_control_task(void *arg)
@@ -115,8 +118,9 @@ static void motor_control_task(void *arg)
     bool kicking = true;
     TickType_t kick_deadline = 0;
     begin_kick(dir, &kick_deadline);
-    ESP_LOGI(TAG, "reciprocation started (cruise=%u%%, kick=%dms @ 100%%)",
-             (unsigned)CONFIG_MOTOR_PWM_DUTY_PERCENT, CONFIG_MOTOR_KICK_MS);
+    ESP_LOGI(TAG, "reciprocation started (cruise=%u%%, kick=%dms @ %u%%)",
+             (unsigned)CONFIG_MOTOR_PWM_DUTY_PERCENT, CONFIG_MOTOR_KICK_MS,
+             (unsigned)MOTOR_KICK_DUTY_PERCENT);
 
     while (true) {
         TickType_t now = xTaskGetTickCount();
