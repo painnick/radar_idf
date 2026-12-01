@@ -495,7 +495,7 @@ CONFIG_PARTITION_TABLE_MD5=y
 # end of Partition Table
 
 #
-# Radar Motor / TB6612FNG + Hall
+# Radar Motor / DRV8871 + Hall
 #
 CONFIG_MOTOR_PWM_GPIO=5
 CONFIG_MOTOR_AIN1_GPIO=6
@@ -511,7 +511,7 @@ CONFIG_HALL_DEBOUNCE_MS=20
 CONFIG_MOTOR_START_DIR_FORWARD=y
 CONFIG_MOTOR_TASK_STACK=3072
 CONFIG_MOTOR_TASK_PRIORITY=5
-# end of Radar Motor / TB6612FNG + Hall
+# end of Radar Motor / DRV8871 + Hall
 
 #
 # Compiler options
