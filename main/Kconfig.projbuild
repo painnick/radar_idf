@@ -1,56 +1,57 @@
-menu "Radar Motor / DRV8871 + Hall"
+menu "Radar Motor / TB6612FNG + Hall"
 
     config MOTOR_PWM_GPIO
-        int "Legacy TB6612 PWMA GPIO (hold LOW on DRV8871)"
-        range -1 21
+        int "TB6612FNG PWMA GPIO"
+        range 0 21
         default 5
         help
-            PCB net was TB6612 PWMA (default GPIO5). Not used for DRV8871 PWM;
-            kept LOW so the trace does not fight IN1/IN2. Set -1 if unwired.
+            GPIO connected to TB6612FNG PWMA (or PWMB). LEDC PWM speed control.
 
     config MOTOR_AIN1_GPIO
-        int "DRV8871 IN1 GPIO (TB6612 AIN1)"
+        int "TB6612FNG AIN1 GPIO"
         range 0 21
         default 6
         help
-            TB6612 AIN1 net → DRV8871 IN1 (PWM while forward, IN2=0).
+            GPIO connected to TB6612FNG AIN1 (or BIN1). Direction input.
 
     config MOTOR_AIN2_GPIO
-        int "DRV8871 IN2 GPIO (TB6612 AIN2)"
+        int "TB6612FNG AIN2 GPIO"
         range 0 21
         default 7
         help
-            TB6612 AIN2 net → DRV8871 IN2 (PWM while reverse, IN1=0).
+            GPIO connected to TB6612FNG AIN2 (or BIN2). Direction input.
 
     config MOTOR_STBY_GPIO
-        int "Legacy TB6612 STBY GPIO"
+        int "TB6612FNG STBY GPIO (-1 = hardwired HIGH)"
         range -1 21
         default 4
         help
-            PCB STBY net (default GPIO4). Still driven HIGH while the motor runs
-            on carriers that expect it. DRV8871 chip has no STBY; set -1 if NC.
+            GPIO connected to TB6612FNG STBY. HIGH = operate, LOW = standby.
+            Set -1 if STBY is tied to 3.3V.
 
     config MOTOR_PWM_FREQ_HZ
         int "Motor PWM frequency (Hz)"
         range 1000 40000
         default 20000
         help
-            LEDC PWM frequency on IN2 (GPIO7). 20 kHz is typical.
+            LEDC PWM frequency on PWMA/PWMB. 20 kHz is typical (above audible range).
 
     config MOTOR_PWM_DUTY_PERCENT
-        int "Motor cruise speed (%)"
+        int "Motor PWM duty cycle (%)"
         range 1 100
         default 80
         help
-            Cruise speed 1–100 after kick. Mapped to IN2 (GPIO7) PWM.
+            Cruise speed as percent of full duty on PWMx, after the start/reverse kick.
+            Forward: AIN1=1, AIN2=0. Reverse: AIN1=0, AIN2=1.
 
     config MOTOR_KICK_MS
         int "Start/reverse kick time (ms)"
         range 0 5000
         default 400
         help
-            On the initial start and on the single direction reversal, hold
-            full speed for this long, then drop to cruise speed.
+            On the initial start and on the single direction reversal, hold PWM
+            at 100% for this long, then drop to the cruise duty. After the
+            return end-stop the motor stops and stays stopped.
 
     config HALL_END_A_GPIO
         int "Hall end-stop A GPIO"
@@ -84,7 +85,8 @@ menu "Radar Motor / DRV8871 + Hall"
         bool "Start moving toward end B (forward) on boot"
         default y
         help
-            If enabled, first motion is forward toward end B (DRV8871 IN1=1).
+            If enabled, first motion is AIN1=1 / AIN2=0 (forward toward end B).
+            If disabled, first motion is reverse toward end A.
 
     config MOTOR_TASK_STACK
         int "Motor control task stack size"

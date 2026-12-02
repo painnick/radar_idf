@@ -1,17 +1,16 @@
 /**
  * @file main.c
- * @brief ESP32-C3: DRV8871 DC motor + 2 Hall end-stops, one reciprocation then stop.
+ * @brief ESP32-C3: TB6612FNG DC motor + 2 Hall end-stops, one reciprocation then stop.
  *
- * Wiring (defaults, menuconfig "Radar Motor / DRV8871 + Hall"):
- *   TB6612 PCB nets (unchanged):
- *     AIN1 / GPIO6  -> DRV8871 IN1 (PWM=정회전, IN2=0)
- *     AIN2 / GPIO7  -> DRV8871 IN2 (PWM=역회전, IN1=0)
- *     PWMA / GPIO5  -> held LOW (not PWM)
- *     STBY / GPIO4  -> HIGH while running (carrier)
- *   Hall end A        -> GPIO1
- *   Hall end B        -> GPIO0
- *   DRV8871 VM        -> motor supply (6.5–45 V)
- *   GND               -> common ground with ESP32
+ * Wiring (defaults, change via menuconfig "Radar Motor / TB6612FNG + Hall"):
+ *   TB6612FNG PWMA -> GPIO5  (LEDC PWM)
+ *   TB6612FNG AIN1 -> GPIO6  (direction)
+ *   TB6612FNG AIN2 -> GPIO7  (direction)
+ *   TB6612FNG STBY -> GPIO4 (or tie to 3.3V and set STBY=-1)
+ *   Hall end A     -> GPIO1  (active-low recommended, internal pull-up)
+ *   Hall end B     -> GPIO0
+ *   VM             -> motor supply (per TB6612FNG datasheet)
+ *   GND            -> common ground with ESP32
  *
  * Behavior:
  *   Start and the single direction reversal each run at 100% PWM for
@@ -22,7 +21,7 @@
  */
 
 #include "hall_sensor.h"
-#include "motor_drv8871.h"
+#include "motor_tb6612fng.h"
 
 #include "esp_app_desc.h"
 #include "esp_log.h"
@@ -87,9 +86,9 @@ static motor_dir_t choose_start_dir(void)
 static void begin_kick(motor_dir_t dir, TickType_t *kick_deadline)
 {
     /* Drop direction first so the 100% duty is not applied in the old direction. */
-    ESP_ERROR_CHECK(motor_drv8871_set_dir(MOTOR_DIR_STOP));
-    ESP_ERROR_CHECK(motor_drv8871_set_duty_percent(100));
-    ESP_ERROR_CHECK(motor_drv8871_set_dir(dir));
+    ESP_ERROR_CHECK(motor_tb6612fng_set_dir(MOTOR_DIR_STOP));
+    ESP_ERROR_CHECK(motor_tb6612fng_set_duty_percent(100));
+    ESP_ERROR_CHECK(motor_tb6612fng_set_dir(dir));
     *kick_deadline = xTaskGetTickCount() + pdMS_TO_TICKS(CONFIG_MOTOR_KICK_MS);
     ESP_LOGI(TAG, "kick %s at 100%% for %dms",
              (dir == MOTOR_DIR_FORWARD) ? "FORWARD" : "REVERSE", CONFIG_MOTOR_KICK_MS);
@@ -100,13 +99,13 @@ static void motor_control_task(void *arg)
     (void)arg;
     motor_evt_t evt;
 
-    ESP_ERROR_CHECK(motor_drv8871_enable(true));
-    vTaskDelay(pdMS_TO_TICKS(5));
+    ESP_ERROR_CHECK(motor_tb6612fng_enable(true));
+    vTaskDelay(pdMS_TO_TICKS(5)); /* STBY wake settling */
 
     motor_dir_t dir = choose_start_dir();
     if (dir == MOTOR_DIR_STOP) {
         ESP_LOGE(TAG, "cannot start: both ends detected");
-        motor_drv8871_set_dir(MOTOR_DIR_BRAKE);
+        motor_tb6612fng_set_dir(MOTOR_DIR_BRAKE);
         vTaskDelete(NULL);
         return;
     }
@@ -124,7 +123,7 @@ static void motor_control_task(void *arg)
 
         if (kicking) {
             if ((int32_t)(kick_deadline - now) <= 0) {
-                ESP_ERROR_CHECK(motor_drv8871_set_duty_percent(CONFIG_MOTOR_PWM_DUTY_PERCENT));
+                ESP_ERROR_CHECK(motor_tb6612fng_set_duty_percent(CONFIG_MOTOR_PWM_DUTY_PERCENT));
                 kicking = false;
                 ESP_LOGI(TAG, "cruise %u%%", (unsigned)CONFIG_MOTOR_PWM_DUTY_PERCENT);
             } else {
@@ -136,7 +135,7 @@ static void motor_control_task(void *arg)
             continue;
         }
 
-        motor_dir_t cur = motor_drv8871_get_dir();
+        motor_dir_t cur = motor_tb6612fng_get_dir();
         bool at_end = false;
 
         if (evt == EVT_HALL_A && cur == MOTOR_DIR_REVERSE) {
@@ -162,7 +161,7 @@ static void motor_control_task(void *arg)
         }
 
         ESP_LOGI(TAG, "reciprocation done — brake and stay stopped");
-        ESP_ERROR_CHECK(motor_drv8871_set_dir(MOTOR_DIR_BRAKE));
+        ESP_ERROR_CHECK(motor_tb6612fng_set_dir(MOTOR_DIR_BRAKE));
         break;
     }
 
@@ -172,7 +171,7 @@ static void motor_control_task(void *arg)
 void app_main(void)
 {
     const esp_app_desc_t *app = esp_app_get_description();
-    ESP_LOGI(TAG, "radar_idf: DRV8871 + dual Hall reciprocate (ESP32-C3)");
+    ESP_LOGI(TAG, "radar_idf: TB6612FNG + dual Hall reciprocate (ESP32-C3)");
     ESP_LOGI(TAG, "image version : %s", app->version);
     ESP_LOGI(TAG, "project name  : %s", app->project_name);
     ESP_LOGI(TAG, "compile time  : %s %s", app->date, app->time);
@@ -185,9 +184,9 @@ void app_main(void)
         return;
     }
 
-    ESP_ERROR_CHECK(motor_drv8871_init(CONFIG_MOTOR_AIN1_GPIO, CONFIG_MOTOR_AIN2_GPIO,
-                                        CONFIG_MOTOR_PWM_GPIO, CONFIG_MOTOR_STBY_GPIO,
-                                        CONFIG_MOTOR_PWM_FREQ_HZ, CONFIG_MOTOR_PWM_DUTY_PERCENT));
+    ESP_ERROR_CHECK(motor_tb6612fng_init(CONFIG_MOTOR_PWM_GPIO, CONFIG_MOTOR_AIN1_GPIO,
+                                         CONFIG_MOTOR_AIN2_GPIO, CONFIG_MOTOR_STBY_GPIO,
+                                         CONFIG_MOTOR_PWM_FREQ_HZ, CONFIG_MOTOR_PWM_DUTY_PERCENT));
 
     hall_sensor_config_t hall_cfg = {
         .gpio_a = CONFIG_HALL_END_A_GPIO,
@@ -207,6 +206,6 @@ void app_main(void)
                                 CONFIG_MOTOR_TASK_PRIORITY, NULL);
     if (ok != pdPASS) {
         ESP_LOGE(TAG, "motor_ctrl task create failed");
-        motor_drv8871_enable(false);
+        motor_tb6612fng_enable(false);
     }
 }
