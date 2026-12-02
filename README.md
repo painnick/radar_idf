@@ -12,14 +12,14 @@ ESP32-C3 + ESP-IDF v5.5.2 기반 펌웨어입니다.
 | Framework | ESP-IDF v5.5.2 |
 | 모터 드라이버 | DRV8871 (H-bridge 1채널: **IN1·IN2** 2입력, Table 1 제어) |
 | 센서 | 디지털 Hall 스위치 2개 (끝단 A / 끝단 B) |
-| 동작 | 출발·반전 시 **85% / 400 ms** 킥 → 순항, 반대 끝단에서 **제동 후 정지** |
-| 기본 속도 | PWM 듀티 **80%** (20 kHz), 킥은 **85%** |
-| 기동 킥 | 출발과 방향 반전마다 **85% / 400 ms** (`MOTOR_KICK_DUTY_PERCENT`) |
+| 동작 | 출발·반전 시 **100% / 400 ms** 킥 → 순항, 반대 끝단에서 **제동 후 정지** |
+| 기본 속도 | PWM 듀티 **80%** (20 kHz), 킥은 **100%** |
+| 기동 킥 | 출발과 방향 반전마다 **400 ms** (설정 가능) |
 
 ## 기능
 
 - DRV8871 **PWM 속도 제어** (IN1·IN2에 PWM 조합, 기본 20 kHz / 순항 80% 듀티 — TB6612의 별도 PWMA와 방식이 다름)
-- 출발·방향 반전 시 **85% 듀티 킥** (기본 400 ms) 후 순항 듀티
+- 출발·방향 반전 시 **100% 듀티 킥** (기본 400 ms) 후 순항 듀티
 - 첫 끝단에서 **한 번 반전**, 반대 끝단에서 **단락 제동 후 유지**
 - **정방향 / 역방향 / 정지(coast) / 브레이크**
 - TB6612 `STBY` 핀은 DRV8871 **8핀 패키지에 없음** (슬립은 **IN1=IN2=0** 약 1 ms 유지로 진입)
@@ -42,12 +42,12 @@ ESP32-C3 + ESP-IDF v5.5.2 기반 펌웨어입니다.
 
 [한 번 왕복]
   출발
-       → PWM 85% 를 400 ms
+       → PWM 100% 를 400 ms
        → 이후 PWM 80% 순항
 
   진행 방향의 끝단 Hall 감지 (첫 번째)
        → 즉시 방향 반전
-       → PWM 85% 를 400 ms
+       → PWM 100% 를 400 ms
        → 이후 PWM 80% 순항
 
   반대 끝단 Hall 감지 (두 번째)
@@ -110,7 +110,7 @@ DRV8871은 **IN1·IN2 두 로직 입력만**으로 H-bridge를 제어합니다(T
 |----------|--------|------|
 | 주파수 | **20 kHz** | 가청 대역 이상, menuconfig에서 1–40 kHz |
 | 듀티 | **80%** | 킥 이후 순항 속도, menuconfig에서 1–100% |
-| 기동 킥 | **85% / 400 ms** | 출발과 방향 반전 시에만 (`MOTOR_KICK_DUTY_PERCENT`). 끝나면 순항 듀티 |
+| 기동 킥 | **100% / 400 ms** | 출발과 방향 반전 시에만. 끝나면 순항 듀티 |
 | 해상도 | 10-bit | 듀티 0–1023 단계 |
 
 > 순항 듀티와 킥 시간은 `idf.py menuconfig` → **Motor PWM duty cycle (%)**, **Start/reverse kick time (ms)** 로 변경할 수 있습니다.
@@ -229,7 +229,7 @@ idf.py menuconfig
 | TB6612FNG STBY GPIO | 4 | DRV8871 **미사용** (menuconfig **-1** 권장) |
 | Motor PWM frequency (Hz) | 20000 | LEDC PWM 주파수 |
 | Motor PWM duty cycle (%) | 80 | 킥 이후 순항 속도 (1–100) |
-| Start/reverse kick time (ms) | 400 | 출발·반전 시 킥 듀티(85%) 유지 시간 (0–5000) |
+| Start/reverse kick time (ms) | 400 | 출발·반전 시 100% 유지 시간 (0–5000) |
 | Hall end-stop A GPIO | 1 | 끝단 A |
 | Hall end-stop B GPIO | 0 | 끝단 B |
 | Hall sensors are active-low | Yes | 감지 = LOW |
@@ -271,12 +271,12 @@ I (xxx) app: IDF version   : v5.5.2-...
 I (xxx) tb6612fng: init PWM=5 AIN1=6 AIN2=7 STBY=4 PWM=20000Hz duty=80%
 I (xxx) hall: init A=GPIO1 B=GPIO0 active_low debounce=20ms
 I (xxx) app: boot mid-travel → start FORWARD
-I (xxx) app: kick FORWARD at 85% for 400ms
-I (xxx) app: reciprocation started (cruise=80%, kick=400ms @ 85%)
+I (xxx) app: kick FORWARD at 100% for 400ms
+I (xxx) app: reciprocation started (cruise=80%, kick=400ms @ 100%)
 I (xxx) app: cruise 80%
 I (xxx) hall: end B detected (GPIO 0)
 I (xxx) app: end B detected (was FORWARD)
-I (xxx) app: kick REVERSE at 85% for 400ms
+I (xxx) app: kick REVERSE at 100% for 400ms
 I (xxx) app: cruise 80%
 I (xxx) hall: end A detected (GPIO 1)
 I (xxx) app: end A detected (was REVERSE)
@@ -288,7 +288,7 @@ I (xxx) app: reciprocation done — brake and stay stopped
 | 증상 | 확인 사항 |
 |------|-----------|
 | 모터가 안 돎 | **VM** 전원, 공통 GND, 슬립 상태 여부(IN1=IN2=0 1 ms), IN2/IN1 핀 번호, PWM 듀티 의미 반전 여부 |
-| 모터가 너무 느리거나 기동 안 됨 | 순항 듀티·킥 듀티(기본 85%)·킥 시간을 올리기 (순항 80% / 400 ms), 기구 마찰/부하 확인 |
+| 모터가 너무 느리거나 기동 안 됨 | 순항 듀티 또는 킥 시간을 올리기 (기본 80% / 400 ms), 기구 마찰/부하 확인 |
 | 한 방향으로만 돌다 안 멈춤 | Hall 전원/GND, 자석 극성·거리, Active-Low/High 설정 |
 | 끝에서 방향이 계속 뒤집힘 | 디바운스 시간 증가, 자석이 센서에 너무 넓게 걸치지 않는지 확인 |
 | 출발·반전 킥이 너무 짧/김 | `Start/reverse kick time (ms)` 조정 (기본 400) |
