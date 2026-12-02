@@ -22,10 +22,33 @@ static void gpio_level(int pin, int level)
 static void release_pwm_channels()
 {
   /* Do not call pause()/pauseChannel(): that path wedges setPWM() on the
-   * next direction change and stops UART. Just drop CH1/CH2 outputs. */
+   * next direction change and stops UART. Drop CH1/CH2 and forget the mode
+   * so the next setPWM rebinds the pin. A channel left in PWM mode is
+   * started again by resume(), and HAL ignores the start once it is busy. */
   __HAL_RCC_TIM3_CLK_ENABLE();
+  if (s_tim != nullptr) {
+    /* PWM_Start leaves the channel BUSY. The next Start then refuses to
+     * enable it, so the return trip (second Hall) never drives the pin. */
+    HAL_TIM_PWM_Stop(s_tim->getHandle(), TIM_CHANNEL_1);
+    HAL_TIM_PWM_Stop(s_tim->getHandle(), TIM_CHANNEL_2);
+    s_tim->setMode(1, TIMER_OUTPUT_DISABLED);
+    s_tim->setMode(2, TIMER_OUTPUT_DISABLED);
+  }
   CLEAR_BIT(TIM3->CCER, TIM_CCER_CC1E | TIM_CCER_CC2E);
   s_pwm_pin = -1;
+}
+
+static void write_duty(uint32_t channel, uint8_t duty_percent)
+{
+  const uint32_t arr = TIM3->ARR;
+  const uint32_t ccr = ((arr + 1U) * duty_percent) / 100U;
+  if (channel == 1U) {
+    TIM3->CCR1 = ccr;
+  } else {
+    TIM3->CCR2 = ccr;
+  }
+  /* Do not set EGR.UG here. Doing that on every fade step resets the
+   * counter, so a still-high compare keeps the pin on and the motor surges. */
 }
 
 static void force_out(uint16_t pin, GPIO_PinState state)
@@ -78,10 +101,12 @@ static void apply_pwm(int pwm_pin, int other_pin, int other_level, uint8_t duty_
      * edges produce no UART. PA_7_ALT1 is TIM3_CH2. */
     const PinName tim_pin = (pwm_pin == PIN_IN2) ? PA_7_ALT1 : PA_6;
     s_tim->setPWM(ch, tim_pin, s_pwm_freq_hz, duty_percent);
+    write_duty(ch, duty_percent);
     s_tim->resume();
     s_pwm_pin = pwm_pin;
   } else {
     s_tim->setCaptureCompare(ch, duty_percent, PERCENT_COMPARE_FORMAT);
+    write_duty(ch, duty_percent);
     s_tim->resume();
   }
 
@@ -166,6 +191,7 @@ void motor_drv8871_set_duty_percent(uint8_t duty_percent)
   if (s_ready && s_pwm_pin >= 0 &&
       (s_dir == MOTOR_DIR_FORWARD || s_dir == MOTOR_DIR_REVERSE)) {
     const uint32_t ch = (s_pwm_pin == PIN_IN1) ? 1 : 2;
+    /* Preload updates on the next PWM period. No counter reset. */
     s_tim->setCaptureCompare(ch, duty_percent, PERCENT_COMPARE_FORMAT);
   }
 }
@@ -215,5 +241,11 @@ void motor_drv8871_log_outputs(const char *tag)
   Serial.print(" CC2=");
   Serial.print((TIM3->CCER & TIM_CCER_CC2E) ? 1 : 0);
   Serial.print(" CEN=");
-  Serial.println((TIM3->CR1 & TIM_CR1_CEN) ? 1 : 0);
+  Serial.print((TIM3->CR1 & TIM_CR1_CEN) ? 1 : 0);
+  Serial.print(" CCR1=");
+  Serial.print(TIM3->CCR1);
+  Serial.print(" CCR2=");
+  Serial.print(TIM3->CCR2);
+  Serial.print(" ARR=");
+  Serial.println(TIM3->ARR);
 }
