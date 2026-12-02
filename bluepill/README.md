@@ -1,13 +1,13 @@
 # Bluepill + DRV8871 firmware
 
-STM32F103C8 (Bluepill) port of the radar reciprocate controller.
+STM32F103C8 (Bluepill) radar reciprocate controller. Built with PlatformIO `framework = stm32cube` (STM32Cube HAL). Image `2.0.0-stm32cube`.
 
 ## Pinmap
 
 | Function | Pin | Notes |
 |----------|-----|-------|
 | DRV8871 IN1 | PA6 | TIM3_CH1 PWM (forward) |
-| DRV8871 IN2 | PA7 | TIM3_CH2 PWM (reverse, `PA7_ALT1`) |
+| DRV8871 IN2 | PA7 | TIM3_CH2 PWM (reverse) |
 | Hall End A | PB0 | Active-low + pull-up |
 | Hall End B | PB1 | Active-low + pull-up |
 | Pot 0 (speed) | PA0 | ADC1_IN0, 0–3.3 V = 0–100%. 10 nF wiper to GND |

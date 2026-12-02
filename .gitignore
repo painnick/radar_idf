@@ -1,7 +1,7 @@
-# ESP-IDF / CMake build outputs
+# Build outputs
 build/
+bluepill/.pio/
 cmake-build-*/
-sdkconfig.old
 .build-profile
 
 # IDE / editor

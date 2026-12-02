@@ -1,0 +1,520 @@
+/**
+ * STM32F103C8 + DRV8871 + dual Hall. STM32Cube HAL.
+ *
+ * PA6 TIM3_CH1 forward, PA7 TIM3_CH2 reverse.
+ * PB0/PB1 Hall, active low. PB12-PB15 DIP mode, ON = GND = 1.
+ * PA0 speed, PA1 Mode 15 rest, PA2 Mode 15 fade. USART1 PA9/PA10.
+ * PC13 LED, active low: blink while running, solid ON when stopped.
+ */
+
+#include "hall_sensor.h"
+#include "log.h"
+#include "motor_drv8871.h"
+#include "stm32f1xx_hal.h"
+
+#include <stdbool.h>
+#include <stdint.h>
+
+#define PWM_FREQ_HZ 20000U
+#define DELAY_POT_FULL_MS 10000U
+#define FADE_POT_FULL_MS 3000U
+#define ADC_FULL_SCALE 4095U
+#define DEFAULT_DUTY_PERCENT 80U
+#define HALL_DEBOUNCE_MS 20U
+#define MODE_RECIPROCATE 0U
+#define MODE_RAMP_REVERSE 15U
+#define ADC_CH_SPEED 0U
+#define ADC_CH_REST 1U
+#define ADC_CH_FADE 2U
+
+static bool s_done = false;
+static bool s_ramping = false;
+static bool s_dwelling = false;
+static uint32_t s_ramp_start_ms = 0;
+static uint32_t s_dwell_start_ms = 0;
+static uint32_t s_dwell_ms = 0;
+static uint32_t s_ramp_ms = 0;
+static uint8_t s_ramp_from_duty = 0;
+static MotorDir s_ramp_next_dir = MOTOR_DIR_FORWARD;
+static uint8_t s_motion_duty = DEFAULT_DUTY_PERCENT;
+static uint8_t s_mode = 0;
+static bool s_have_reverse = false;
+static HallEnd s_reverse_end = HALL_END_A;
+static uint32_t s_low_since_ms[2] = {0, 0};
+static bool s_latched[2] = {false, false};
+static bool s_adc_ready = false;
+
+void SystemClock_Config(void);
+static void gpio_init(void);
+static void app_setup(void);
+static void app_loop(void);
+
+void SysTick_Handler(void)
+{
+  HAL_IncTick();
+}
+
+void Error_Handler(void)
+{
+  while (1) {
+  }
+}
+
+static void delay_us(uint32_t us)
+{
+  uint32_t start = DWT->CYCCNT;
+  uint32_t ticks = us * (SystemCoreClock / 1000000U);
+  while ((DWT->CYCCNT - start) < ticks) {
+  }
+}
+
+static void dwt_init(void)
+{
+  CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;
+  DWT->CYCCNT = 0;
+  DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;
+}
+
+static void led_on(bool on)
+{
+  HAL_GPIO_WritePin(GPIOC, GPIO_PIN_13, on ? GPIO_PIN_RESET : GPIO_PIN_SET);
+}
+
+static void keep_hall_pins_gpio(void)
+{
+  TIM3->CCER &= ~(TIM_CCER_CC3E | TIM_CCER_CC4E);
+  hall_sensor_reapply_pins();
+}
+
+static void log_pin_diag(const char *tag)
+{
+  uint32_t idr = GPIOB->IDR;
+  uint32_t ccer = TIM3->CCER;
+  uart_log("%s IDR PB0=%u PB1=%u detA=%u detB=%u CC3E=%u CC4E=%u\r\n",
+       tag,
+       (idr & GPIO_PIN_0) ? 1U : 0U,
+       (idr & GPIO_PIN_1) ? 1U : 0U,
+       hall_sensor_is_detected(HALL_END_A) ? 1U : 0U,
+       hall_sensor_is_detected(HALL_END_B) ? 1U : 0U,
+       (ccer & TIM_CCER_CC3E) ? 1U : 0U,
+       (ccer & TIM_CCER_CC4E) ? 1U : 0U);
+}
+
+static uint8_t read_dip_mode(void)
+{
+  const uint16_t pins[4] = {GPIO_PIN_12, GPIO_PIN_13, GPIO_PIN_14, GPIO_PIN_15};
+  uint8_t mode = 0;
+  for (int i = 0; i < 4; i++) {
+    if (HAL_GPIO_ReadPin(GPIOB, pins[i]) == GPIO_PIN_RESET) {
+      mode |= (uint8_t)(1U << i);
+    }
+  }
+  return mode;
+}
+
+static void log_dip_mode(void)
+{
+  s_mode = read_dip_mode();
+  uart_log("\r\n================================\r\n");
+  uart_log(" MODE %s%u   PB15..PB12 = %c%c%c%c\r\n",
+       s_mode < 10U ? " " : "", s_mode,
+       (s_mode & 8U) ? '1' : '0', (s_mode & 4U) ? '1' : '0',
+       (s_mode & 2U) ? '1' : '0', (s_mode & 1U) ? '1' : '0');
+  uart_log(" PB15  PB14  PB13  PB12\r\n ");
+  for (int bit = 3; bit >= 0; bit--) {
+    uart_log("%s", (s_mode & (1U << bit)) ? "ON    " : "OFF   ");
+  }
+  uart_log("\r\n ON = switch closed to GND = 1\r\n");
+  if (s_mode == MODE_RAMP_REVERSE) {
+    uart_log(" behavior: each PB0/PB1 samples PA0-PA2, fades PA2 (0-3 s), rests PA1 (0-10 s), reverses\r\n");
+  } else if (s_mode == MODE_RECIPROCATE) {
+    uart_log(" behavior: first Hall reverses, the other Hall stops\r\n");
+  } else {
+    uart_log(" behavior: reserved — same as Mode 0\r\n");
+  }
+  uart_log("================================\r\n");
+}
+
+static void adc_hw_init(void)
+{
+  if (s_adc_ready) {
+    return;
+  }
+  __HAL_RCC_ADC1_CLK_ENABLE();
+  RCC_PeriphCLKInitTypeDef clk = {0};
+  clk.PeriphClockSelection = RCC_PERIPHCLK_ADC;
+  clk.AdcClockSelection = RCC_ADCPCLK2_DIV6;
+  HAL_RCCEx_PeriphCLKConfig(&clk);
+
+  ADC1->CR2 |= ADC_CR2_ADON;
+  delay_us(2);
+  ADC1->CR2 |= ADC_CR2_RSTCAL;
+  while ((ADC1->CR2 & ADC_CR2_RSTCAL) != 0U) {
+  }
+  ADC1->CR2 |= ADC_CR2_CAL;
+  while ((ADC1->CR2 & ADC_CR2_CAL) != 0U) {
+  }
+  ADC1->CR2 &= ~ADC_CR2_CONT;
+  ADC1->CR1 &= ~ADC_CR1_SCAN;
+  ADC1->SQR1 = 0;
+  ADC1->CR2 |= ADC_CR2_EXTSEL | ADC_CR2_EXTTRIG;
+  s_adc_ready = true;
+}
+
+static void adc_set_pot_sample_time(void)
+{
+  ADC1->SMPR2 = (ADC1->SMPR2 & ~0x1FFU) | 0x1FFU;
+}
+
+static uint16_t adc_once(uint32_t channel)
+{
+  uint32_t spins = 0;
+  ADC1->CR2 &= ~ADC_CR2_ADON;
+  adc_set_pot_sample_time();
+  ADC1->CR1 &= ~ADC_CR1_SCAN;
+  ADC1->SQR1 = 0;
+  ADC1->SQR3 = channel & 0x1FU;
+  ADC1->CR2 &= ~ADC_CR2_CONT;
+  ADC1->CR2 |= ADC_CR2_EXTSEL | ADC_CR2_EXTTRIG;
+  ADC1->CR2 |= ADC_CR2_ADON;
+  delay_us(20);
+  (void)ADC1->DR;
+  ADC1->SR = 0;
+  ADC1->CR2 |= ADC_CR2_SWSTART;
+  while ((ADC1->SR & ADC_SR_EOC) == 0U) {
+    if (++spins > 200000U) {
+      return 0;
+    }
+  }
+  return (uint16_t)(ADC1->DR & 0x0FFFU);
+}
+
+static uint16_t read_adc(uint32_t channel, const char *name)
+{
+  uint32_t sum = 0;
+  const int samples = 8;
+  adc_hw_init();
+  for (int i = 0; i < 8; i++) {
+    (void)adc_once(channel);
+  }
+  for (int i = 0; i < samples; i++) {
+    sum += adc_once(channel);
+  }
+  uint16_t raw = (uint16_t)((sum + (samples / 2)) / samples);
+  uart_log("app: adc %s raw=%u\r\n", name, raw);
+  return raw;
+}
+
+static uint8_t duty_from_raw(uint16_t raw)
+{
+  uint32_t pct = ((uint32_t)raw * 100U) / ADC_FULL_SCALE;
+  if (pct > 100U) {
+    pct = 100U;
+  }
+  return (uint8_t)pct;
+}
+
+static uint32_t delay_ms_from_raw(uint16_t raw)
+{
+  return ((uint32_t)raw * DELAY_POT_FULL_MS) / ADC_FULL_SCALE;
+}
+
+static uint8_t read_motion_duty(void)
+{
+  uint16_t raw = read_adc(ADC_CH_SPEED, "PA0");
+  uint8_t pct = duty_from_raw(raw);
+  uart_log("app: pot PA0 raw=%u duty=%u%%\r\n", raw, pct);
+  return pct;
+}
+
+static void begin_run(MotorDir dir, bool sample_speed)
+{
+  if (sample_speed) {
+    s_motion_duty = read_motion_duty();
+  }
+  motor_drv8871_set_duty_percent(s_motion_duty);
+  motor_drv8871_set_dir(dir);
+  keep_hall_pins_gpio();
+  uart_log("app: run %s at %u%%\r\n",
+       dir == MOTOR_DIR_FORWARD ? "FORWARD" : "REVERSE", s_motion_duty);
+  log_pin_diag("app: run");
+  motor_drv8871_log_outputs("app: run");
+}
+
+static void finish_stop(void)
+{
+  uart_log("app: brake/stop\r\n");
+  motor_drv8871_set_dir(MOTOR_DIR_BRAKE);
+  keep_hall_pins_gpio();
+  s_done = true;
+  led_on(true);
+  log_pin_diag("app: stopped");
+  motor_drv8871_log_outputs("app: stopped");
+}
+
+static MotorDir choose_start_dir(void)
+{
+  if (hall_sensor_is_detected(HALL_END_B)) {
+    uart_log("app: boot on PB1 → start REVERSE\r\n");
+    return MOTOR_DIR_REVERSE;
+  }
+  if (hall_sensor_is_detected(HALL_END_A)) {
+    uart_log("app: boot on PB0 → start FORWARD\r\n");
+    return MOTOR_DIR_FORWARD;
+  }
+  uart_log("app: boot mid-travel → start FORWARD\r\n");
+  return MOTOR_DIR_FORWARD;
+}
+
+static const char *end_name(HallEnd end)
+{
+  return (end == HALL_END_A) ? "PB0" : "PB1";
+}
+
+static void begin_rest_or_reverse(void)
+{
+  motor_drv8871_set_duty_percent(0);
+  motor_drv8871_set_dir(MOTOR_DIR_BRAKE);
+  if (s_dwell_ms == 0U) {
+    uart_log("app: rest 0 ms → reverse now\r\n");
+    begin_run(s_ramp_next_dir, false);
+    return;
+  }
+  s_dwelling = true;
+  s_dwell_start_ms = HAL_GetTick();
+  uart_log("app: rest %lu ms\r\n", (unsigned long)s_dwell_ms);
+}
+
+static void start_ramp_then_reverse(HallEnd end)
+{
+  MotorDir cur = motor_drv8871_get_dir();
+  uint16_t fade_raw;
+  uint16_t speed_raw;
+  uint16_t delay_raw;
+  if (cur != MOTOR_DIR_FORWARD && cur != MOTOR_DIR_REVERSE) {
+    return;
+  }
+  if (s_ramping || s_dwelling) {
+    return;
+  }
+
+  s_ramp_from_duty = s_motion_duty;
+  s_ramp_next_dir = (cur == MOTOR_DIR_FORWARD) ? MOTOR_DIR_REVERSE : MOTOR_DIR_FORWARD;
+  s_dwelling = false;
+
+  fade_raw = read_adc(ADC_CH_FADE, "PA2");
+  speed_raw = read_adc(ADC_CH_SPEED, "PA0");
+  delay_raw = read_adc(ADC_CH_REST, "PA1");
+  s_motion_duty = duty_from_raw(speed_raw);
+  s_dwell_ms = delay_ms_from_raw(delay_raw);
+  s_ramp_ms = ((uint32_t)fade_raw * FADE_POT_FULL_MS) / ADC_FULL_SCALE;
+
+  uart_log("app: %s LOW → PA0 raw=%u duty=%u%% | PA1 raw=%u rest=%lu ms | PA2 raw=%u fade=%lu ms\r\n",
+       end_name(end), speed_raw, s_motion_duty, delay_raw,
+       (unsigned long)s_dwell_ms, fade_raw, (unsigned long)s_ramp_ms);
+
+  if (s_ramp_ms == 0U) {
+    begin_rest_or_reverse();
+    return;
+  }
+  s_ramping = true;
+  s_ramp_start_ms = HAL_GetTick();
+}
+
+static void service_ramp(void)
+{
+  if (s_ramping) {
+    uint32_t elapsed = HAL_GetTick() - s_ramp_start_ms;
+    uint8_t duty;
+    if (elapsed >= s_ramp_ms) {
+      s_ramping = false;
+      uart_log("app: fade done\r\n");
+      begin_rest_or_reverse();
+      return;
+    }
+    duty = (uint8_t)(((uint32_t)s_ramp_from_duty * (s_ramp_ms - elapsed)) / s_ramp_ms);
+    motor_drv8871_set_duty_percent(duty);
+    return;
+  }
+  if (s_dwelling && (int32_t)(HAL_GetTick() - s_dwell_start_ms) >= (int32_t)s_dwell_ms) {
+    s_dwelling = false;
+    uart_log("app: rest done → reverse at sampled PA0 duty\r\n");
+    begin_run(s_ramp_next_dir, false);
+  }
+}
+
+static void on_hall_confirmed(HallEnd end)
+{
+  if (s_mode == MODE_RAMP_REVERSE) {
+    start_ramp_then_reverse(end);
+    return;
+  }
+  if (!s_have_reverse) {
+    MotorDir cur = motor_drv8871_get_dir();
+    MotorDir next;
+    if (cur != MOTOR_DIR_FORWARD && cur != MOTOR_DIR_REVERSE) {
+      return;
+    }
+    s_have_reverse = true;
+    s_reverse_end = end;
+    next = (cur == MOTOR_DIR_FORWARD) ? MOTOR_DIR_REVERSE : MOTOR_DIR_FORWARD;
+    uart_log("app: first %s LOW → reverse\r\n", end_name(end));
+    begin_run(next, true);
+    return;
+  }
+  if (end != s_reverse_end) {
+    uart_log("app: other %s LOW → brake/stop\r\n", end_name(end));
+    finish_stop();
+  }
+}
+
+static void seed_latches(void)
+{
+  const HallEnd ends[2] = {HALL_END_A, HALL_END_B};
+  for (int i = 0; i < 2; i++) {
+    if (hall_sensor_is_detected(ends[i])) {
+      s_low_since_ms[i] = HAL_GetTick();
+      s_latched[i] = true;
+      uart_log("app: seed latch %s\r\n", end_name(ends[i]));
+    }
+  }
+}
+
+static void service_halls(void)
+{
+  const HallEnd ends[2] = {HALL_END_A, HALL_END_B};
+  uint32_t now;
+  if (s_done) {
+    motor_drv8871_set_dir(MOTOR_DIR_BRAKE);
+    led_on(true);
+    return;
+  }
+  keep_hall_pins_gpio();
+  now = HAL_GetTick();
+  for (int i = 0; i < 2; i++) {
+    if (hall_sensor_is_detected(ends[i])) {
+      if (s_low_since_ms[i] == 0U) {
+        s_low_since_ms[i] = now;
+      }
+      if (!s_latched[i] && (now - s_low_since_ms[i]) >= HALL_DEBOUNCE_MS) {
+        s_latched[i] = true;
+        on_hall_confirmed(ends[i]);
+        if (s_done) {
+          return;
+        }
+      }
+    } else {
+      s_low_since_ms[i] = 0;
+      s_latched[i] = false;
+    }
+  }
+}
+
+static void app_setup(void)
+{
+  led_on(false);
+  HAL_Delay(200);
+  uart_log("\r\nradar: DRV8871 (STM32Cube HAL)\r\n");
+  uart_log("image version : 2.0.0-stm32cube\r\n");
+  uart_log("UART: USART1 PA9=TX PA10=RX @115200\r\n");
+  uart_log("first PB0/PB1 LOW → reverse | other pin LOW → stop\r\n");
+  uart_log("PA0-PA2 sampled when a reverse starts\r\n");
+  uart_log("compile time  : %s %s\r\n", __DATE__, __TIME__);
+
+  motor_drv8871_init(PWM_FREQ_HZ, DEFAULT_DUTY_PERCENT);
+  hall_sensor_init(true, HALL_DEBOUNCE_MS, 0);
+  keep_hall_pins_gpio();
+  motor_drv8871_enable(true);
+  log_pin_diag("app: after init");
+
+  s_done = false;
+  s_have_reverse = false;
+  seed_latches();
+  log_dip_mode();
+
+  if (hall_sensor_is_detected(HALL_END_A) && hall_sensor_is_detected(HALL_END_B)) {
+    uart_log("app: both Hall LOW at boot → STOP\r\n");
+    finish_stop();
+    return;
+  }
+  begin_run(choose_start_dir(), true);
+  uart_log("app: started (duty=%u%%)\r\n", s_motion_duty);
+}
+
+static void app_loop(void)
+{
+  hall_sensor_poll();
+  if (s_done) {
+    led_on(true);
+    motor_drv8871_set_dir(MOTOR_DIR_BRAKE);
+    return;
+  }
+  led_on((HAL_GetTick() % 500U) < 250U);
+  if (s_ramping || s_dwelling) {
+    service_ramp();
+  }
+  service_halls();
+}
+
+static void gpio_init(void)
+{
+  GPIO_InitTypeDef gpio = {0};
+  __HAL_RCC_GPIOA_CLK_ENABLE();
+  __HAL_RCC_GPIOB_CLK_ENABLE();
+  __HAL_RCC_GPIOC_CLK_ENABLE();
+
+  gpio.Pin = GPIO_PIN_0 | GPIO_PIN_1 | GPIO_PIN_2;
+  gpio.Mode = GPIO_MODE_ANALOG;
+  gpio.Pull = GPIO_NOPULL;
+  HAL_GPIO_Init(GPIOA, &gpio);
+
+  gpio.Pin = GPIO_PIN_12 | GPIO_PIN_13 | GPIO_PIN_14 | GPIO_PIN_15;
+  gpio.Mode = GPIO_MODE_INPUT;
+  gpio.Pull = GPIO_PULLUP;
+  HAL_GPIO_Init(GPIOB, &gpio);
+
+  gpio.Pin = GPIO_PIN_13;
+  gpio.Mode = GPIO_MODE_OUTPUT_PP;
+  gpio.Pull = GPIO_NOPULL;
+  gpio.Speed = GPIO_SPEED_FREQ_LOW;
+  HAL_GPIO_Init(GPIOC, &gpio);
+}
+
+void SystemClock_Config(void)
+{
+  RCC_OscInitTypeDef osc = {0};
+  RCC_ClkInitTypeDef clk = {0};
+
+  osc.OscillatorType = RCC_OSCILLATORTYPE_HSE;
+  osc.HSEState = RCC_HSE_ON;
+  osc.HSEPredivValue = RCC_HSE_PREDIV_DIV1;
+  osc.PLL.PLLState = RCC_PLL_ON;
+  osc.PLL.PLLSource = RCC_PLLSOURCE_HSE;
+  osc.PLL.PLLMUL = RCC_PLL_MUL9;
+  if (HAL_RCC_OscConfig(&osc) != HAL_OK) {
+    Error_Handler();
+  }
+
+  clk.ClockType = RCC_CLOCKTYPE_HCLK | RCC_CLOCKTYPE_SYSCLK |
+                  RCC_CLOCKTYPE_PCLK1 | RCC_CLOCKTYPE_PCLK2;
+  clk.SYSCLKSource = RCC_SYSCLKSOURCE_PLLCLK;
+  clk.AHBCLKDivider = RCC_SYSCLK_DIV1;
+  clk.APB1CLKDivider = RCC_HCLK_DIV2;
+  clk.APB2CLKDivider = RCC_HCLK_DIV1;
+  if (HAL_RCC_ClockConfig(&clk, FLASH_LATENCY_2) != HAL_OK) {
+    Error_Handler();
+  }
+}
+
+int main(void)
+{
+  HAL_Init();
+  SystemClock_Config();
+  dwt_init();
+  gpio_init();
+  log_init();
+  app_setup();
+  while (1) {
+    app_loop();
+  }
+}
