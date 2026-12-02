@@ -40,6 +40,8 @@ static uint8_t s_motion_duty = DEFAULT_DUTY_PERCENT;
 static uint8_t s_mode = 0;
 static bool s_have_reverse = false;
 static HallEnd s_reverse_end = HALL_END_A;
+static bool s_have_hall_arm = false;
+static HallEnd s_hall_arm = HALL_END_A;
 static uint32_t s_low_since_ms[2] = {0, 0};
 static bool s_latched[2] = {false, false};
 static bool s_adc_ready = false;
@@ -126,7 +128,7 @@ static void log_dip_mode(void)
   }
   uart_log("\r\n ON = switch closed to GND = 1\r\n");
   if (s_mode == MODE_RAMP_REVERSE) {
-    uart_log(" behavior: each PB0/PB1 samples PA0-PA2, fades PA2 (0-3 s), rests PA1 (0-10 s), reverses\r\n");
+    uart_log(" behavior: the other Hall samples PA0-PA2, fades PA2 (0-3 s), rests PA1 (0-10 s), reverses; the same Hall is ignored\r\n");
   } else if (s_mode == MODE_RECIPROCATE) {
     uart_log(" behavior: first Hall reverses, the other Hall stops\r\n");
   } else {
@@ -285,22 +287,27 @@ static void begin_rest_or_reverse(void)
   uart_log("app: rest %lu ms\r\n", (unsigned long)s_dwell_ms);
 }
 
-static void start_ramp_then_reverse(HallEnd end)
+static bool start_ramp_then_reverse(HallEnd end)
 {
   MotorDir cur = motor_drv8871_get_dir();
   uint16_t fade_raw;
   uint16_t speed_raw;
   uint16_t delay_raw;
-  if (cur != MOTOR_DIR_FORWARD && cur != MOTOR_DIR_REVERSE) {
-    return;
-  }
-  if (s_ramping || s_dwelling) {
-    return;
-  }
+  bool in_sequence = s_ramping || s_dwelling;
 
-  s_ramp_from_duty = s_motion_duty;
-  s_ramp_next_dir = (cur == MOTOR_DIR_FORWARD) ? MOTOR_DIR_REVERSE : MOTOR_DIR_FORWARD;
-  s_dwelling = false;
+  if (in_sequence) {
+    s_ramp_next_dir = (s_ramp_next_dir == MOTOR_DIR_FORWARD)
+                          ? MOTOR_DIR_REVERSE
+                          : MOTOR_DIR_FORWARD;
+    s_ramp_from_duty = motor_drv8871_get_duty_percent();
+    s_ramping = false;
+    s_dwelling = false;
+  } else if (cur == MOTOR_DIR_FORWARD || cur == MOTOR_DIR_REVERSE) {
+    s_ramp_next_dir = (cur == MOTOR_DIR_FORWARD) ? MOTOR_DIR_REVERSE : MOTOR_DIR_FORWARD;
+    s_ramp_from_duty = s_motion_duty;
+  } else {
+    return false;
+  }
 
   fade_raw = read_adc(ADC_CH_FADE, "PA2");
   speed_raw = read_adc(ADC_CH_SPEED, "PA0");
@@ -315,10 +322,11 @@ static void start_ramp_then_reverse(HallEnd end)
 
   if (s_ramp_ms == 0U) {
     begin_rest_or_reverse();
-    return;
+    return true;
   }
   s_ramping = true;
   s_ramp_start_ms = HAL_GetTick();
+  return true;
 }
 
 static void service_ramp(void)
@@ -346,7 +354,14 @@ static void service_ramp(void)
 static void on_hall_confirmed(HallEnd end)
 {
   if (s_mode == MODE_RAMP_REVERSE) {
-    start_ramp_then_reverse(end);
+    if (s_have_hall_arm && end == s_hall_arm) {
+      uart_log("app: %s LOW again → ignore\r\n", end_name(end));
+      return;
+    }
+    if (start_ramp_then_reverse(end)) {
+      s_have_hall_arm = true;
+      s_hall_arm = end;
+    }
     return;
   }
   if (!s_have_reverse) {
@@ -377,6 +392,11 @@ static void seed_latches(void)
       s_latched[i] = true;
       uart_log("app: seed latch %s\r\n", end_name(ends[i]));
     }
+  }
+  if (hall_sensor_is_detected(HALL_END_A) != hall_sensor_is_detected(HALL_END_B)) {
+    s_have_hall_arm = true;
+    s_hall_arm = hall_sensor_is_detected(HALL_END_A) ? HALL_END_A : HALL_END_B;
+    uart_log("app: arm %s (same Hall ignored until the other)\r\n", end_name(s_hall_arm));
   }
 }
 
@@ -415,7 +435,7 @@ static void app_setup(void)
   led_on(false);
   HAL_Delay(200);
   uart_log("\r\nradar: DRV8871 (STM32Cube HAL)\r\n");
-  uart_log("image version : 2.0.0-stm32cube\r\n");
+  uart_log("image version : 2.0.1-stm32cube\r\n");
   uart_log("UART: USART1 PA9=TX PA10=RX @115200\r\n");
   uart_log("first PB0/PB1 LOW → reverse | other pin LOW → stop\r\n");
   uart_log("PA0-PA2 sampled when a reverse starts\r\n");
