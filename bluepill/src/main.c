@@ -434,7 +434,7 @@ static void service_oled(void)
   char num[8];
   char extra[8];
   char line[22];
-  if (!s_oled_ok || (now - last_ms) < 200U) {
+  if (!s_oled_ok || (now - last_ms) < 500U) {
     return;
   }
   last_ms = now;
