@@ -3,17 +3,20 @@
  *
  * PA6 TIM3_CH1 forward, PA7 TIM3_CH2 reverse.
  * PB0/PB1 Hall, active low. PB12-PB15 DIP mode, ON = GND = 1.
- * PA0 speed, PA1 Mode 15 rest, PA2 Mode 15 fade. USART1 PA9/PA10.
- * PC13 LED, active low: blink while running, solid ON when stopped.
+ * PA0 speed, PA1 Mode 15 rest, PA2 Mode 15 fade. PA3-PA5 shown only.
+ * USART1 PA9/PA10. PC13 LED, active low.
+ * SH1106 I2C1: SCK(SCL) PB6, SDA PB7.
  */
 
 #include "hall_sensor.h"
 #include "log.h"
 #include "motor_drv8871.h"
+#include "oled_sh1106.h"
 #include "stm32f1xx_hal.h"
 
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdio.h>
 
 #define PWM_FREQ_HZ 20000U
 #define DELAY_POT_FULL_MS 10000U
@@ -45,6 +48,7 @@ static HallEnd s_hall_arm = HALL_END_A;
 static uint32_t s_low_since_ms[2] = {0, 0};
 static bool s_latched[2] = {false, false};
 static bool s_adc_ready = false;
+static bool s_oled_ok = false;
 
 void SystemClock_Config(void);
 static void gpio_init(void);
@@ -165,7 +169,7 @@ static void adc_hw_init(void)
 
 static void adc_set_pot_sample_time(void)
 {
-  ADC1->SMPR2 = (ADC1->SMPR2 & ~0x1FFU) | 0x1FFU;
+  ADC1->SMPR2 = (ADC1->SMPR2 & ~0x3FFFFU) | 0x3FFFFU;
 }
 
 static uint16_t adc_once(uint32_t channel)
@@ -189,6 +193,17 @@ static uint16_t adc_once(uint32_t channel)
     }
   }
   return (uint16_t)(ADC1->DR & 0x0FFFU);
+}
+
+static uint16_t read_adc_quiet(uint32_t channel)
+{
+  uint32_t sum = 0;
+  adc_hw_init();
+  (void)adc_once(channel);
+  for (int i = 0; i < 4; i++) {
+    sum += adc_once(channel);
+  }
+  return (uint16_t)((sum + 2U) / 4U);
 }
 
 static uint16_t read_adc(uint32_t channel, const char *name)
@@ -400,6 +415,59 @@ static void seed_latches(void)
   }
 }
 
+static void format_u16_commas(char *out, size_t n, uint16_t value)
+{
+  if (value >= 1000U) {
+    snprintf(out, n, "%u,%03u", (unsigned)(value / 1000U), (unsigned)(value % 1000U));
+  } else {
+    snprintf(out, n, "%u", (unsigned)value);
+  }
+}
+
+static void service_oled(void)
+{
+  static uint32_t last_ms = 0;
+  uint32_t now = HAL_GetTick();
+  uint16_t raw[6];
+  uint32_t rest_ms;
+  uint32_t fade_ms;
+  char num[8];
+  char extra[8];
+  char line[22];
+  if (!s_oled_ok || (now - last_ms) < 200U) {
+    return;
+  }
+  last_ms = now;
+  for (int i = 0; i < 6; i++) {
+    raw[i] = read_adc_quiet((uint32_t)i);
+  }
+  rest_ms = delay_ms_from_raw(raw[1]);
+  fade_ms = ((uint32_t)raw[2] * FADE_POT_FULL_MS) / ADC_FULL_SCALE;
+  oled_sh1106_clear();
+  format_u16_commas(num, sizeof num, raw[0]);
+  snprintf(extra, sizeof extra, "%u%%", duty_from_raw(raw[0]));
+  snprintf(line, sizeof line, "Speed %5s %4s", num, extra);
+  oled_sh1106_text(0, line);
+  format_u16_commas(num, sizeof num, raw[1]);
+  snprintf(extra, sizeof extra, "%lu.%lus",
+           (unsigned long)(rest_ms / 1000U),
+           (unsigned long)((rest_ms % 1000U) / 100U));
+  snprintf(line, sizeof line, "Delay %5s %4s", num, extra);
+  oled_sh1106_text(1, line);
+  format_u16_commas(num, sizeof num, raw[2]);
+  snprintf(extra, sizeof extra, "%lu.%02lus",
+           (unsigned long)(fade_ms / 1000U),
+           (unsigned long)((fade_ms % 1000U) / 10U));
+  snprintf(line, sizeof line, "Fade  %5s %5s", num, extra);
+  oled_sh1106_text(2, line);
+  for (int i = 3; i < 6; i++) {
+    format_u16_commas(num, sizeof num, raw[i]);
+    snprintf(line, sizeof line, "PA%u   %5s", i, num);
+    oled_sh1106_text((uint8_t)i, line);
+  }
+  (void)oled_sh1106_flush();
+}
+
 static void service_halls(void)
 {
   const HallEnd ends[2] = {HALL_END_A, HALL_END_B};
@@ -440,6 +508,12 @@ static void app_setup(void)
   uart_log("first PB0/PB1 LOW → reverse | other pin LOW → stop\r\n");
   uart_log("PA0-PA2 sampled when a reverse starts\r\n");
   uart_log("compile time  : %s %s\r\n", __DATE__, __TIME__);
+  s_oled_ok = oled_sh1106_init();
+  if (s_oled_ok) {
+    uart_log("oled: SH1106 I2C1 SCK=PB6 SDA=PB7 addr=0x%02X\r\n", oled_sh1106_address());
+  } else {
+    uart_log("oled: init failed\r\n");
+  }
 
   motor_drv8871_init(PWM_FREQ_HZ, DEFAULT_DUTY_PERCENT);
   hall_sensor_init(true, HALL_DEBOUNCE_MS, 0);
@@ -463,6 +537,7 @@ static void app_setup(void)
 
 static void app_loop(void)
 {
+  service_oled();
   hall_sensor_poll();
   if (s_done) {
     led_on(true);
@@ -483,7 +558,7 @@ static void gpio_init(void)
   __HAL_RCC_GPIOB_CLK_ENABLE();
   __HAL_RCC_GPIOC_CLK_ENABLE();
 
-  gpio.Pin = GPIO_PIN_0 | GPIO_PIN_1 | GPIO_PIN_2;
+  gpio.Pin = GPIO_PIN_0 | GPIO_PIN_1 | GPIO_PIN_2 | GPIO_PIN_3 | GPIO_PIN_4 | GPIO_PIN_5;
   gpio.Mode = GPIO_MODE_ANALOG;
   gpio.Pull = GPIO_NOPULL;
   HAL_GPIO_Init(GPIOA, &gpio);
