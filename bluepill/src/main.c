@@ -29,6 +29,9 @@
 #define ADC_CH_SPEED 0U
 #define ADC_CH_REST 1U
 #define ADC_CH_FADE 2U
+#define OLED_HOLD_MS 5000U
+#define OLED_ADC_DELTA 100U
+#define OLED_POLL_MS 500U
 
 static bool s_done = false;
 static bool s_ramping = false;
@@ -49,6 +52,7 @@ static uint32_t s_low_since_ms[2] = {0, 0};
 static bool s_latched[2] = {false, false};
 static bool s_adc_ready = false;
 static bool s_oled_ok = false;
+static uint32_t s_oled_hold_until_ms = 0;
 
 void SystemClock_Config(void);
 static void gpio_init(void);
@@ -426,7 +430,10 @@ static void format_u16_commas(char *out, size_t n, uint16_t value)
 
 static void service_oled(void)
 {
-  static uint32_t last_ms = 0;
+  static uint32_t last_poll_ms = 0;
+  static bool display_on = true;
+  static bool have_prev = false;
+  static uint16_t prev_raw[6];
   uint32_t now = HAL_GetTick();
   uint16_t raw[6];
   uint32_t rest_ms;
@@ -434,12 +441,43 @@ static void service_oled(void)
   char num[8];
   char extra[8];
   char line[22];
-  if (!s_oled_ok || (now - last_ms) < 500U) {
+  bool changed = false;
+  if (!s_oled_ok) {
     return;
   }
-  last_ms = now;
+  if (display_on && (int32_t)(now - s_oled_hold_until_ms) >= 0) {
+    display_on = false;
+    (void)oled_sh1106_set_on(false);
+  }
+  if ((now - last_poll_ms) < OLED_POLL_MS) {
+    return;
+  }
+  last_poll_ms = now;
   for (int i = 0; i < 6; i++) {
     raw[i] = read_adc_quiet((uint32_t)i);
+  }
+  if (have_prev) {
+    for (int i = 0; i < 6; i++) {
+      int32_t delta = (int32_t)raw[i] - (int32_t)prev_raw[i];
+      if (delta >= (int32_t)OLED_ADC_DELTA || delta <= -(int32_t)OLED_ADC_DELTA) {
+        changed = true;
+        break;
+      }
+    }
+  }
+  for (int i = 0; i < 6; i++) {
+    prev_raw[i] = raw[i];
+  }
+  have_prev = true;
+  if (changed) {
+    s_oled_hold_until_ms = now + OLED_HOLD_MS;
+    if (!display_on) {
+      display_on = true;
+      (void)oled_sh1106_set_on(true);
+    }
+  }
+  if (!display_on) {
+    return;
   }
   rest_ms = delay_ms_from_raw(raw[1]);
   fade_ms = ((uint32_t)raw[2] * FADE_POT_FULL_MS) / ADC_FULL_SCALE;
@@ -514,7 +552,10 @@ static void app_setup(void)
   uart_log("compile time  : %s %s\r\n", __DATE__, __TIME__);
   s_oled_ok = oled_sh1106_init();
   if (s_oled_ok) {
+    s_oled_hold_until_ms = HAL_GetTick() + OLED_HOLD_MS;
     uart_log("oled: SH1106 I2C1 SCK=PB6 SDA=PB7 addr=0x%02X\r\n", oled_sh1106_address());
+    uart_log("oled: on for %lus, wake if ADC moves by %u\r\n",
+             (unsigned long)(OLED_HOLD_MS / 1000U), OLED_ADC_DELTA);
   } else {
     uart_log("oled: init failed\r\n");
   }

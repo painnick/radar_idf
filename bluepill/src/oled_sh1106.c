@@ -220,6 +220,11 @@ uint8_t oled_sh1106_address(void)
   return s_addr7;
 }
 
+bool oled_sh1106_set_on(bool on)
+{
+  return cmd1(on ? 0xAFU : 0xAEU);
+}
+
 void oled_sh1106_clear(void)
 {
   memset(s_fb, 0, sizeof s_fb);
