@@ -55,7 +55,7 @@ DRV8871 표 1: 정방향 `IN1=PWM, IN2=0` / 역방향 `IN1=0, IN2=PWM` / 브레�
 | SCK | PB6 |
 | SDA | PB7 |
 
-200 ms마다 PA0–PA5를 다시 읽습니다. 화면은 Speed(PA0), Delay(PA1), Fade(PA2), PA3–PA5 순입니다. ADC 원시 값은 천 단위 쉼표와 우측 정렬로 찍고, Speed는 듀티(%), Delay·Fade는 초를 같이 표시합니다. 이 읽기는 모터가 쓰는 샘플과 별도이며, UART 로그를 남기지 않습니다.
+200 ms마다 PA0–PA5를 다시 읽습니다. 맨 위는 DIP 모드 번호와 PB15..PB12 비트이고, 이어서 Speed(PA0), Delay(PA1), Fade(PA2), PA3–PA5 순입니다. ADC 원시 값은 천 단위 쉼표와 우측 정렬로 찍고, Speed는 듀티(%), Delay·Fade는 초를 같이 표시합니다. 이 읽기는 모터가 쓰는 샘플과 별도이며, UART 로그를 남기지 않습니다.
 
 ## 남은 핀
 
