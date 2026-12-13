@@ -453,11 +453,21 @@ static void service_oled(void)
     return;
   }
   last_poll_ms = now;
+  {
+    uint8_t dip = read_dip_mode();
+    if (dip != s_mode) {
+      s_mode = dip;
+      changed = true;
+    }
+  }
   for (int i = 0; i < 6; i++) {
     raw[i] = read_adc_quiet((uint32_t)i);
   }
   if (have_prev) {
-    for (int i = 0; i < 6; i++) {
+    /* PA2/PA3/PA5 do not wake the panel; PA0/PA1/PA4 still do. */
+    static const uint8_t wake_ch[] = {0U, 1U, 4U};
+    for (unsigned w = 0; w < sizeof wake_ch; w++) {
+      uint8_t i = wake_ch[w];
       int32_t delta = (int32_t)raw[i] - (int32_t)prev_raw[i];
       if (delta >= (int32_t)OLED_ADC_DELTA || delta <= -(int32_t)OLED_ADC_DELTA) {
         changed = true;
