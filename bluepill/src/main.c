@@ -29,10 +29,9 @@
 #define ADC_CH_SPEED 0U
 #define ADC_CH_REST 1U
 #define ADC_CH_FADE 2U
-#define OLED_HOLD_MS 5000U
+#define OLED_HOLD_MS 30000U
 #define OLED_ADC_DELTA 100U
 #define OLED_POLL_MS 500U
-#define OLED_ALWAYS_ON 1
 #define SPEED_POLL_MS 100U
 #define FADE_POLL_MS 50U
 
@@ -512,7 +511,7 @@ static void service_oled(void)
   if (!s_oled_ok) {
     return;
   }
-  if (!OLED_ALWAYS_ON && display_on && (int32_t)(now - s_oled_hold_until_ms) >= 0) {
+  if (display_on && (int32_t)(now - s_oled_hold_until_ms) >= 0) {
     display_on = false;
     (void)oled_sh1106_set_on(false);
   }
@@ -531,10 +530,12 @@ static void service_oled(void)
     raw[i] = read_adc_quiet((uint32_t)i);
   }
   if (have_prev) {
-    /* PA2/PA3/PA5 do not wake the panel; PA0/PA1/PA4 still do. */
-    static const uint8_t wake_ch[] = {0U, 1U, 4U};
-    for (unsigned w = 0; w < sizeof wake_ch; w++) {
-      uint8_t i = wake_ch[w];
+    /* Wake on ADC channels used by the active mode: PA0+PA2 (Mode 0), PA0+PA1+PA2 (Mode 15). */
+    const uint8_t wake_mask = (s_mode == MODE_RAMP_REVERSE) ? 0x07U : 0x05U;
+    for (uint8_t i = 0; i < 3U; i++) {
+      if ((wake_mask & (1U << i)) == 0U) {
+        continue;
+      }
       int32_t delta = (int32_t)raw[i] - (int32_t)prev_raw[i];
       if (delta >= (int32_t)OLED_ADC_DELTA || delta <= -(int32_t)OLED_ADC_DELTA) {
         changed = true;
