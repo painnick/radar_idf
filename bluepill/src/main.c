@@ -1,10 +1,10 @@
 /**
- * STM32F103C8 + DRV8871 + dual Hall. STM32Cube HAL.
+ * WeAct BluePill+ (STM32F103C8) + DRV8871 + dual Hall. STM32Cube HAL.
  *
  * PA6 TIM3_CH1 forward, PA7 TIM3_CH2 reverse.
  * PB0/PB1 Hall, active low. PB12-PB15 DIP mode, ON = GND = 1.
  * PA0 speed, PA1 Mode 15 rest, PA2 Mode 15 fade. PA3-PA5 shown only.
- * USART1 PA9/PA10. PC13 LED, active low.
+ * USART1 PA9/PA10. PB2 LED, active high.
  * SH1106 I2C1: SCK(SCL) PB6, SDA PB7.
  */
 
@@ -32,10 +32,14 @@
 #define OLED_HOLD_MS 5000U
 #define OLED_ADC_DELTA 100U
 #define OLED_POLL_MS 500U
+#define OLED_ALWAYS_ON 1
+#define SPEED_POLL_MS 100U
+#define FADE_POLL_MS 50U
 
 static bool s_done = false;
 static bool s_ramping = false;
 static bool s_dwelling = false;
+static bool s_ramp_then_stop = false;
 static uint32_t s_ramp_start_ms = 0;
 static uint32_t s_dwell_start_ms = 0;
 static uint32_t s_dwell_ms = 0;
@@ -87,7 +91,7 @@ static void dwt_init(void)
 
 static void led_on(bool on)
 {
-  HAL_GPIO_WritePin(GPIOC, GPIO_PIN_13, on ? GPIO_PIN_RESET : GPIO_PIN_SET);
+  HAL_GPIO_WritePin(GPIOB, GPIO_PIN_2, on ? GPIO_PIN_SET : GPIO_PIN_RESET);
 }
 
 static void keep_hall_pins_gpio(void)
@@ -294,6 +298,11 @@ static const char *end_name(HallEnd end)
 
 static void begin_rest_or_reverse(void)
 {
+  if (s_ramp_then_stop) {
+    s_ramp_then_stop = false;
+    finish_stop();
+    return;
+  }
   motor_drv8871_set_duty_percent(0);
   motor_drv8871_set_dir(MOTOR_DIR_BRAKE);
   if (s_dwell_ms == 0U) {
@@ -314,6 +323,7 @@ static bool start_ramp_then_reverse(HallEnd end)
   uint16_t delay_raw;
   bool in_sequence = s_ramping || s_dwelling;
 
+  s_ramp_then_stop = false;
   if (in_sequence) {
     s_ramp_next_dir = (s_ramp_next_dir == MOTOR_DIR_FORWARD)
                           ? MOTOR_DIR_REVERSE
@@ -348,11 +358,67 @@ static bool start_ramp_then_reverse(HallEnd end)
   return true;
 }
 
+static bool start_mode0_fade(HallEnd end, bool then_stop)
+{
+  uint16_t fade_raw;
+  if (then_stop) {
+    if (s_ramping && s_ramp_then_stop) {
+      return false;
+    }
+    s_ramp_from_duty = s_ramping ? motor_drv8871_get_duty_percent() : s_motion_duty;
+    s_ramping = false;
+    s_dwelling = false;
+    s_ramp_then_stop = true;
+    s_dwell_ms = 0U;
+    fade_raw = read_adc(ADC_CH_FADE, "PA2");
+    s_ramp_ms = ((uint32_t)fade_raw * FADE_POT_FULL_MS) / ADC_FULL_SCALE;
+    uart_log("app: other %s LOW → PA2 raw=%u fade=%lu ms → brake/stop\r\n",
+         end_name(end), fade_raw, (unsigned long)s_ramp_ms);
+    if (s_ramp_ms == 0U) {
+      s_ramp_then_stop = false;
+      finish_stop();
+      return true;
+    }
+    s_ramping = true;
+    s_ramp_start_ms = HAL_GetTick();
+    return true;
+  } else {
+    MotorDir cur = motor_drv8871_get_dir();
+    uint16_t speed_raw;
+    if (cur != MOTOR_DIR_FORWARD && cur != MOTOR_DIR_REVERSE) {
+      return false;
+    }
+    s_ramp_next_dir = (cur == MOTOR_DIR_FORWARD) ? MOTOR_DIR_REVERSE : MOTOR_DIR_FORWARD;
+    s_ramp_from_duty = s_motion_duty;
+    s_ramp_then_stop = false;
+    s_dwell_ms = 0U;
+    fade_raw = read_adc(ADC_CH_FADE, "PA2");
+    speed_raw = read_adc(ADC_CH_SPEED, "PA0");
+    s_motion_duty = duty_from_raw(speed_raw);
+    s_ramp_ms = ((uint32_t)fade_raw * FADE_POT_FULL_MS) / ADC_FULL_SCALE;
+    uart_log("app: first %s LOW → PA0 raw=%u duty=%u%% | PA2 raw=%u fade=%lu ms → reverse\r\n",
+         end_name(end), speed_raw, s_motion_duty, fade_raw, (unsigned long)s_ramp_ms);
+    if (s_ramp_ms == 0U) {
+      begin_rest_or_reverse();
+      return true;
+    }
+    s_ramping = true;
+    s_ramp_start_ms = HAL_GetTick();
+    return true;
+  }
+}
+
 static void service_ramp(void)
 {
+  static uint32_t last_fade_poll_ms = 0;
   if (s_ramping) {
-    uint32_t elapsed = HAL_GetTick() - s_ramp_start_ms;
+    uint32_t now = HAL_GetTick();
+    uint32_t elapsed = now - s_ramp_start_ms;
     uint8_t duty;
+    if (s_mode == MODE_RAMP_REVERSE && (now - last_fade_poll_ms) >= FADE_POLL_MS) {
+      last_fade_poll_ms = now;
+      s_ramp_ms = ((uint32_t)read_adc_quiet(ADC_CH_FADE) * FADE_POT_FULL_MS) / ADC_FULL_SCALE;
+    }
     if (elapsed >= s_ramp_ms) {
       s_ramping = false;
       uart_log("app: fade done\r\n");
@@ -363,10 +429,18 @@ static void service_ramp(void)
     motor_drv8871_set_duty_percent(duty);
     return;
   }
-  if (s_dwelling && (int32_t)(HAL_GetTick() - s_dwell_start_ms) >= (int32_t)s_dwell_ms) {
-    s_dwelling = false;
-    uart_log("app: rest done → reverse at sampled PA0 duty\r\n");
-    begin_run(s_ramp_next_dir, false);
+  if (s_dwelling) {
+    static uint32_t last_dwell_poll_ms = 0;
+    uint32_t now = HAL_GetTick();
+    if (s_mode == MODE_RAMP_REVERSE && (now - last_dwell_poll_ms) >= FADE_POLL_MS) {
+      last_dwell_poll_ms = now;
+      s_dwell_ms = delay_ms_from_raw(read_adc_quiet(ADC_CH_REST));
+    }
+    if ((int32_t)(now - s_dwell_start_ms) >= (int32_t)s_dwell_ms) {
+      s_dwelling = false;
+      uart_log("app: rest done → reverse at sampled PA0 duty\r\n");
+      begin_run(s_ramp_next_dir, false);
+    }
   }
 }
 
@@ -384,21 +458,14 @@ static void on_hall_confirmed(HallEnd end)
     return;
   }
   if (!s_have_reverse) {
-    MotorDir cur = motor_drv8871_get_dir();
-    MotorDir next;
-    if (cur != MOTOR_DIR_FORWARD && cur != MOTOR_DIR_REVERSE) {
-      return;
+    if (start_mode0_fade(end, false)) {
+      s_have_reverse = true;
+      s_reverse_end = end;
     }
-    s_have_reverse = true;
-    s_reverse_end = end;
-    next = (cur == MOTOR_DIR_FORWARD) ? MOTOR_DIR_REVERSE : MOTOR_DIR_FORWARD;
-    uart_log("app: first %s LOW → reverse\r\n", end_name(end));
-    begin_run(next, true);
     return;
   }
   if (end != s_reverse_end) {
-    uart_log("app: other %s LOW → brake/stop\r\n", end_name(end));
-    finish_stop();
+    (void)start_mode0_fade(end, true);
   }
 }
 
@@ -445,7 +512,7 @@ static void service_oled(void)
   if (!s_oled_ok) {
     return;
   }
-  if (display_on && (int32_t)(now - s_oled_hold_until_ms) >= 0) {
+  if (!OLED_ALWAYS_ON && display_on && (int32_t)(now - s_oled_hold_until_ms) >= 0) {
     display_on = false;
     (void)oled_sh1106_set_on(false);
   }
@@ -489,8 +556,6 @@ static void service_oled(void)
   if (!display_on) {
     return;
   }
-  rest_ms = delay_ms_from_raw(raw[1]);
-  fade_ms = ((uint32_t)raw[2] * FADE_POT_FULL_MS) / ADC_FULL_SCALE;
   oled_sh1106_clear();
   snprintf(line, sizeof line, "Mode %u %c%c%c%c", s_mode,
            (s_mode & 8U) ? '1' : '0', (s_mode & 4U) ? '1' : '0',
@@ -500,23 +565,22 @@ static void service_oled(void)
   snprintf(extra, sizeof extra, "%u%%", duty_from_raw(raw[0]));
   snprintf(line, sizeof line, "Speed %5s %4s", num, extra);
   oled_sh1106_text(1, line);
-  format_u16_commas(num, sizeof num, raw[1]);
-  snprintf(extra, sizeof extra, "%lu.%lus",
-           (unsigned long)(rest_ms / 1000U),
-           (unsigned long)((rest_ms % 1000U) / 100U));
-  snprintf(line, sizeof line, "Delay %5s %4s", num, extra);
-  oled_sh1106_text(2, line);
+  if (s_mode == MODE_RAMP_REVERSE) {
+    rest_ms = delay_ms_from_raw(raw[1]);
+    format_u16_commas(num, sizeof num, raw[1]);
+    snprintf(extra, sizeof extra, "%lu.%lus",
+             (unsigned long)(rest_ms / 1000U),
+             (unsigned long)((rest_ms % 1000U) / 100U));
+    snprintf(line, sizeof line, "Delay %5s %4s", num, extra);
+    oled_sh1106_text(2, line);
+  }
+  fade_ms = ((uint32_t)raw[2] * FADE_POT_FULL_MS) / ADC_FULL_SCALE;
   format_u16_commas(num, sizeof num, raw[2]);
   snprintf(extra, sizeof extra, "%lu.%02lus",
            (unsigned long)(fade_ms / 1000U),
            (unsigned long)((fade_ms % 1000U) / 10U));
   snprintf(line, sizeof line, "Fade  %5s %5s", num, extra);
-  oled_sh1106_text(3, line);
-  for (int i = 3; i < 6; i++) {
-    format_u16_commas(num, sizeof num, raw[i]);
-    snprintf(line, sizeof line, "PA%u   %5s", i, num);
-    oled_sh1106_text((uint8_t)(i + 1), line);
-  }
+  oled_sh1106_text(s_mode == MODE_RAMP_REVERSE ? 3U : 2U, line);
   (void)oled_sh1106_flush();
 }
 
@@ -590,6 +654,27 @@ static void app_setup(void)
   uart_log("app: started (duty=%u%%)\r\n", s_motion_duty);
 }
 
+static void service_speed(void)
+{
+  static uint32_t last_poll_ms = 0;
+  uint32_t now = HAL_GetTick();
+  MotorDir dir = motor_drv8871_get_dir();
+  uint8_t duty;
+  if (s_done || s_ramping || s_dwelling ||
+      (dir != MOTOR_DIR_FORWARD && dir != MOTOR_DIR_REVERSE)) {
+    return;
+  }
+  if ((now - last_poll_ms) < SPEED_POLL_MS) {
+    return;
+  }
+  last_poll_ms = now;
+  duty = duty_from_raw(read_adc_quiet(ADC_CH_SPEED));
+  if (duty != s_motion_duty) {
+    s_motion_duty = duty;
+    motor_drv8871_set_duty_percent(duty);
+  }
+}
+
 static void app_loop(void)
 {
   service_oled();
@@ -602,6 +687,8 @@ static void app_loop(void)
   led_on((HAL_GetTick() % 500U) < 250U);
   if (s_ramping || s_dwelling) {
     service_ramp();
+  } else {
+    service_speed();
   }
   service_halls();
 }
@@ -611,7 +698,6 @@ static void gpio_init(void)
   GPIO_InitTypeDef gpio = {0};
   __HAL_RCC_GPIOA_CLK_ENABLE();
   __HAL_RCC_GPIOB_CLK_ENABLE();
-  __HAL_RCC_GPIOC_CLK_ENABLE();
 
   gpio.Pin = GPIO_PIN_0 | GPIO_PIN_1 | GPIO_PIN_2 | GPIO_PIN_3 | GPIO_PIN_4 | GPIO_PIN_5;
   gpio.Mode = GPIO_MODE_ANALOG;
@@ -623,11 +709,11 @@ static void gpio_init(void)
   gpio.Pull = GPIO_PULLUP;
   HAL_GPIO_Init(GPIOB, &gpio);
 
-  gpio.Pin = GPIO_PIN_13;
+  gpio.Pin = GPIO_PIN_2;
   gpio.Mode = GPIO_MODE_OUTPUT_PP;
   gpio.Pull = GPIO_NOPULL;
   gpio.Speed = GPIO_SPEED_FREQ_LOW;
-  HAL_GPIO_Init(GPIOC, &gpio);
+  HAL_GPIO_Init(GPIOB, &gpio);
 }
 
 void SystemClock_Config(void)
