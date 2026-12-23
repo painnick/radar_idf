@@ -246,6 +246,56 @@ void oled_sh1106_text(uint8_t page, const char *text)
   }
 }
 
+void oled_sh1106_text_y(uint8_t y, const char *text)
+{
+  uint8_t x = 0;
+  uint8_t page;
+  uint8_t shift;
+  if (y >= (OLED_PAGES * 8U) || text == NULL) {
+    return;
+  }
+  page = y / 8U;
+  shift = y % 8U;
+  while (*text != '\0' && (uint8_t)(x + 6U) <= OLED_W) {
+    const uint8_t *g = glyph(*text);
+    for (uint8_t c = 0; c < 6U; c++) {
+      uint8_t b = g[c];
+      s_fb[(uint16_t)page * OLED_W + x + c] |= (uint8_t)(b << shift);
+      if (shift != 0U && (uint8_t)(page + 1U) < OLED_PAGES) {
+        s_fb[(uint16_t)(page + 1U) * OLED_W + x + c] |= (uint8_t)(b >> (8U - shift));
+      }
+    }
+    x = (uint8_t)(x + 6U);
+    text++;
+  }
+}
+
+void oled_sh1106_hline(uint8_t y)
+{
+  uint8_t page;
+  uint8_t mask;
+  if (y >= (OLED_PAGES * 8U)) {
+    return;
+  }
+  page = y / 8U;
+  mask = (uint8_t)(1U << (y % 8U));
+  for (uint8_t x = 0; x < OLED_W; x++) {
+    s_fb[(uint16_t)page * OLED_W + x] |= mask;
+  }
+}
+
+void oled_sh1106_underline(uint8_t page)
+{
+  if (page >= OLED_PAGES) {
+    return;
+  }
+  /* Bit 7 is the page's bottom row; glyphs use bits 0..6. OR it in so the
+   * text already drawn on this page is kept. */
+  for (uint8_t x = 0; x < OLED_W; x++) {
+    s_fb[(uint16_t)page * OLED_W + x] |= 0x80U;
+  }
+}
+
 bool oled_sh1106_flush(void)
 {
   for (uint8_t page = 0; page < OLED_PAGES; page++) {

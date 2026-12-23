@@ -494,6 +494,42 @@ static void format_u16_commas(char *out, size_t n, uint16_t value)
   }
 }
 
+static bool is_supported_mode(uint8_t mode)
+{
+  return (mode == MODE_RECIPROCATE || mode == MODE_RAMP_REVERSE);
+}
+
+static void start_active_mode(void)
+{
+  s_done = false;
+  s_ramping = false;
+  s_dwelling = false;
+  s_ramp_then_stop = false;
+  s_have_reverse = false;
+  s_have_hall_arm = false;
+  s_low_since_ms[0] = 0;
+  s_low_since_ms[1] = 0;
+  s_latched[0] = false;
+  s_latched[1] = false;
+
+  if (!is_supported_mode(s_mode)) {
+    uart_log("app: unsupported mode %u → stop\r\n", s_mode);
+    motor_drv8871_set_dir(MOTOR_DIR_BRAKE);
+    keep_hall_pins_gpio();
+    led_on(true);
+    return;
+  }
+
+  seed_latches();
+  if (hall_sensor_is_detected(HALL_END_A) && hall_sensor_is_detected(HALL_END_B)) {
+    uart_log("app: both Hall LOW → STOP\r\n");
+    finish_stop();
+    return;
+  }
+  begin_run(choose_start_dir(), true);
+  uart_log("app: started mode %u (duty=%u%%)\r\n", s_mode, s_motion_duty);
+}
+
 static void service_oled(void)
 {
   static uint32_t last_poll_ms = 0;
@@ -508,10 +544,7 @@ static void service_oled(void)
   char extra[8];
   char line[22];
   bool changed = false;
-  if (!s_oled_ok) {
-    return;
-  }
-  if (display_on && (int32_t)(now - s_oled_hold_until_ms) >= 0) {
+  if (s_oled_ok && display_on && (int32_t)(now - s_oled_hold_until_ms) >= 0) {
     display_on = false;
     (void)oled_sh1106_set_on(false);
   }
@@ -523,8 +556,12 @@ static void service_oled(void)
     uint8_t dip = read_dip_mode();
     if (dip != s_mode) {
       s_mode = dip;
+      start_active_mode();
       changed = true;
     }
+  }
+  if (!s_oled_ok) {
+    return;
   }
   for (int i = 0; i < 6; i++) {
     raw[i] = read_adc_quiet((uint32_t)i);
@@ -563,16 +600,17 @@ static void service_oled(void)
   snprintf(line, sizeof line, "Mode %u %c%c%c%c", s_mode,
            (s_mode & 8U) ? '1' : '0', (s_mode & 4U) ? '1' : '0',
            (s_mode & 2U) ? '1' : '0', (s_mode & 1U) ? '1' : '0');
-  oled_sh1106_text(0, line);
+  oled_sh1106_text_y(0, line);
+  oled_sh1106_hline(9);
   if (s_mode != MODE_RECIPROCATE && s_mode != MODE_RAMP_REVERSE) {
-    oled_sh1106_text(1, "Not supported");
+    oled_sh1106_text_y(12, "Not supported");
     (void)oled_sh1106_flush();
     return;
   }
   format_u16_commas(num, sizeof num, raw[0]);
   snprintf(extra, sizeof extra, "%u%%", duty_from_raw(raw[0]));
   snprintf(line, sizeof line, "Speed %5s %4s", num, extra);
-  oled_sh1106_text(1, line);
+  oled_sh1106_text_y(12, line);
   if (s_mode == MODE_RAMP_REVERSE) {
     rest_ms = delay_ms_from_raw(raw[1]);
     format_u16_commas(num, sizeof num, raw[1]);
@@ -580,7 +618,7 @@ static void service_oled(void)
              (unsigned long)(rest_ms / 1000U),
              (unsigned long)((rest_ms % 1000U) / 100U));
     snprintf(line, sizeof line, "Delay %5s %4s", num, extra);
-    oled_sh1106_text(2, line);
+    oled_sh1106_text_y(20, line);
   }
   fade_ms = ((uint32_t)raw[2] * FADE_POT_FULL_MS) / ADC_FULL_SCALE;
   format_u16_commas(num, sizeof num, raw[2]);
@@ -588,7 +626,7 @@ static void service_oled(void)
            (unsigned long)(fade_ms / 1000U),
            (unsigned long)((fade_ms % 1000U) / 10U));
   snprintf(line, sizeof line, "Fade  %5s %5s", num, extra);
-  oled_sh1106_text(s_mode == MODE_RAMP_REVERSE ? 3U : 2U, line);
+  oled_sh1106_text_y(s_mode == MODE_RAMP_REVERSE ? 28U : 20U, line);
   (void)oled_sh1106_flush();
 }
 
@@ -648,18 +686,8 @@ static void app_setup(void)
   motor_drv8871_enable(true);
   log_pin_diag("app: after init");
 
-  s_done = false;
-  s_have_reverse = false;
-  seed_latches();
   log_dip_mode();
-
-  if (hall_sensor_is_detected(HALL_END_A) && hall_sensor_is_detected(HALL_END_B)) {
-    uart_log("app: both Hall LOW at boot → STOP\r\n");
-    finish_stop();
-    return;
-  }
-  begin_run(choose_start_dir(), true);
-  uart_log("app: started (duty=%u%%)\r\n", s_motion_duty);
+  start_active_mode();
 }
 
 static void service_speed(void)
@@ -687,7 +715,7 @@ static void app_loop(void)
 {
   service_oled();
   hall_sensor_poll();
-  if (s_done) {
+  if (!is_supported_mode(s_mode) || s_done) {
     led_on(true);
     motor_drv8871_set_dir(MOTOR_DIR_BRAKE);
     return;
