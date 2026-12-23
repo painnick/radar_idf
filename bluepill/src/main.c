@@ -531,7 +531,9 @@ static void service_oled(void)
   }
   if (have_prev) {
     /* Wake on ADC channels used by the active mode: PA0+PA2 (Mode 0), PA0+PA1+PA2 (Mode 15). */
-    const uint8_t wake_mask = (s_mode == MODE_RAMP_REVERSE) ? 0x07U : 0x05U;
+    const uint8_t wake_mask = (s_mode == MODE_RAMP_REVERSE) ? 0x07U
+                              : (s_mode == MODE_RECIPROCATE) ? 0x05U
+                                                             : 0x00U;
     for (uint8_t i = 0; i < 3U; i++) {
       if ((wake_mask & (1U << i)) == 0U) {
         continue;
@@ -562,6 +564,11 @@ static void service_oled(void)
            (s_mode & 8U) ? '1' : '0', (s_mode & 4U) ? '1' : '0',
            (s_mode & 2U) ? '1' : '0', (s_mode & 1U) ? '1' : '0');
   oled_sh1106_text(0, line);
+  if (s_mode != MODE_RECIPROCATE && s_mode != MODE_RAMP_REVERSE) {
+    oled_sh1106_text(1, "Not supported");
+    (void)oled_sh1106_flush();
+    return;
+  }
   format_u16_commas(num, sizeof num, raw[0]);
   snprintf(extra, sizeof extra, "%u%%", duty_from_raw(raw[0]));
   snprintf(line, sizeof line, "Speed %5s %4s", num, extra);
