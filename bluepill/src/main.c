@@ -609,15 +609,15 @@ static void service_oled(void)
   }
   format_u16_commas(num, sizeof num, raw[0]);
   snprintf(extra, sizeof extra, "%u%%", duty_from_raw(raw[0]));
-  snprintf(line, sizeof line, "Speed %5s %4s", num, extra);
+  snprintf(line, sizeof line, "Speed %5s %6s", num, extra);
   oled_sh1106_text_y(12, line);
   if (s_mode == MODE_RAMP_REVERSE) {
     rest_ms = delay_ms_from_raw(raw[1]);
     format_u16_commas(num, sizeof num, raw[1]);
-    snprintf(extra, sizeof extra, "%lu.%lus",
+    snprintf(extra, sizeof extra, "%lu.%02lus",
              (unsigned long)(rest_ms / 1000U),
-             (unsigned long)((rest_ms % 1000U) / 100U));
-    snprintf(line, sizeof line, "Delay %5s %4s", num, extra);
+             (unsigned long)((rest_ms % 1000U) / 10U));
+    snprintf(line, sizeof line, "Delay %5s %6s", num, extra);
     oled_sh1106_text_y(20, line);
   }
   fade_ms = ((uint32_t)raw[2] * FADE_POT_FULL_MS) / ADC_FULL_SCALE;
@@ -625,7 +625,7 @@ static void service_oled(void)
   snprintf(extra, sizeof extra, "%lu.%02lus",
            (unsigned long)(fade_ms / 1000U),
            (unsigned long)((fade_ms % 1000U) / 10U));
-  snprintf(line, sizeof line, "Fade  %5s %5s", num, extra);
+  snprintf(line, sizeof line, "Fade  %5s %6s", num, extra);
   oled_sh1106_text_y(s_mode == MODE_RAMP_REVERSE ? 28U : 20U, line);
   (void)oled_sh1106_flush();
 }
