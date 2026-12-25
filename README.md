@@ -10,4 +10,4 @@ python -m platformio run -t upload
 python -m platformio device monitor
 ```
 
-보드 사진과 회로도는 [`pcb`](pcb)에 있습니다.
+회로도와 PCB는 [`pcb/Schematic_Radar-Kit_2026-12-25.png`](pcb/Schematic_Radar-Kit_2026-12-25.png), [`pcb/PCB_PCB_Radar-Kit_2026-12-25.png`](pcb/PCB_PCB_Radar-Kit_2026-12-25.png)에 있습니다. 장치 사용 방법은 [`doc/user-manual.md`](doc/user-manual.md)에 있습니다.
